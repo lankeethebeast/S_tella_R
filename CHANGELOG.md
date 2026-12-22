@@ -11,6 +11,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `/demo` shows a scannable QR code next to the generated CAP-0084 `W...`
+  deposit address. It is generated in the browser (`qrcode`), with no external
+  requests, and carries the full address as its accessible label.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated
