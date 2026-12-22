@@ -12,6 +12,7 @@ import {
   type WalletOption,
 } from "@/lib/wallet/wallets-kit";
 import { DelegatePolicyPanel } from "@/app/demo/delegate-policy-panel";
+import { SetPolicyPanel } from "@/app/demo/set-policy-panel";
 
 const EMPTY_WALLETS: WalletOption[] = [];
 let cachedClientWallets: WalletOption[] | null = null;
@@ -480,6 +481,8 @@ pnpm tella send --to ${handle.trim() || "@judge_demo"} --usdc 5 --dry-run`}
           </div>
         </section>
       </div>
+
+      <SetPolicyPanel connected={connected} />
 
       <DelegatePolicyPanel
         contractId={testnetPolicyContractId}
