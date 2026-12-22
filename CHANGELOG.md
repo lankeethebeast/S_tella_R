@@ -11,6 +11,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `signTransactionXdr(walletId, xdr, networkPassphrase)` in `lib/wallet/wallets-kit.ts`
+  signs with Varial (Freighter), MetaMask Stellar Snap or LOBSTR, normalises
+  their response shapes, and reports a declined signature as a friendly
+  `WalletSignError` with code `rejected`.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated
