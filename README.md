@@ -284,8 +284,13 @@ git clone https://github.com/tella-cash/S_tella_R.git
 cd S_tella_R
 pnpm install
 
-# One-command full verification (typegen + tsc + lint + 25 TS test suites + manifests + cargo clippy + 16 Rust tests)
+# One-command full verification (typegen + tsc + lint + 26 TS test suites + manifests + cargo clippy + 16 Rust tests)
 pnpm verify:all
+
+# Verify deployment manifests (.deployments/testnet.json & .deployments/mainnet.json)
+npx tsx scripts/verify-deployments.ts          # Schema & StrKey validation
+npx tsx scripts/verify-deployments.ts --json   # Machine-readable JSON summary (used in CI)
+npx tsx scripts/verify-deployments.ts --live   # Also verify live on-chain presence via Stellar RPC
 
 # Terminal CLI (Protocol 30 status, CAP-0084 muxed W... addresses, dry-run sends)
 pnpm tella status
@@ -329,6 +334,7 @@ Copy `.env.example` to `.env`. Core Stellar Mainnet production variables:
 
 | Document | What It Covers |
 |----------|----------------|
+| [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | OpenAPI-style HTTP reference for all public, webhook, confirmation, security, cron, and internal endpoints. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Deep-dive system architecture, 3-tier contract storage/TTL layout, auth trees, and RPC design. |
 | [SECURITY.md](SECURITY.md) | Custody transparency, WebAuthn/PIN rate limiting, panic-freeze invariants, and disclosure policy. |
 | [docs/MAINNET_DEPLOYMENT_MANIFEST.md](docs/MAINNET_DEPLOYMENT_MANIFEST.md) | Complete 7-component Mainnet deployment inventory, env matrix, and cutover runbook. |

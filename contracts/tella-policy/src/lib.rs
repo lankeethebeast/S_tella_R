@@ -48,12 +48,15 @@ const PERSISTENT_BUMP_AMOUNT: u32 = LEDGERS_PER_DAY * 120;
 const DAILY_WINDOW_SECS: u64 = 86_400;
 const MAX_HOLD_DURATION_SECS: u64 = 7 * 86_400;
 const MAX_ALLOWED_RECIPIENTS: u32 = 10;
+const MAX_BATCH_RECIPIENTS: u32 = 10;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     /// Contract admin (instance storage).
     Admin,
+    /// Pending admin during two-step admin transfer (instance storage).
+    PendingAdmin,
     /// Allowed SEP-41 / SAC token contract address, e.g. Circle USDC SAC (instance storage).
     Token,
     /// Monotonic hold identifier counter (instance storage).
@@ -136,6 +139,13 @@ pub enum SendResult {
     Held(u64),
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchTransferItem {
+    pub to: Address,
+    pub amount: i128,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -156,6 +166,7 @@ pub enum Error {
     DelegateExpired = 14,
     RecipientNotAllowed = 15,
     TooManyAllowedRecipients = 16,
+    InvalidBatch = 17,
 }
 
 #[contractevent]
@@ -167,6 +178,14 @@ pub struct PolicyUpdated {
     pub daily_limit: i128,
     pub hold_threshold: i128,
     pub hold_duration_secs: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianUpdated {
+    #[topic]
+    pub owner: Address,
+    pub guardian: Option<Address>,
 }
 
 #[contractevent]
@@ -246,6 +265,24 @@ pub struct ContractUpgradedEvent {
     #[topic]
     pub admin: Address,
     pub new_wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub current_admin: Address,
+    #[topic]
+    pub pending_admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferred {
+    #[topic]
+    pub old_admin: Address,
+    #[topic]
+    pub new_admin: Address,
 }
 
 #[contractevent]
@@ -392,6 +429,50 @@ impl TellaPolicyContract {
         Ok(())
     }
 
+    /// Step 1 of two-step admin transfer: current admin proposes `new_admin`.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        let current_admin = read_admin(&env)?;
+        current_admin.require_auth();
+
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        bump_instance(&env);
+
+        AdminProposed {
+            current_admin,
+            pending_admin: new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Step 2 of two-step admin transfer: pending admin accepts and becomes `Admin`.
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let old_admin = read_admin(&env)?;
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(Error::Unauthorized)?;
+        pending_admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Admin, &pending_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        bump_instance(&env);
+
+        AdminTransferred {
+            old_admin,
+            new_admin: pending_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
     /// Configures per-owner spend caps, large-send hold threshold, and optional freeze guardian.
     pub fn set_policy(
         env: Env,
@@ -435,6 +516,28 @@ impl TellaPolicyContract {
         }
         .publish(&env);
 
+        Ok(())
+    }
+
+    /// Rotates or clears `owner`'s panic-freeze guardian without rewriting existing spend caps.
+    pub fn set_guardian(
+        env: Env,
+        owner: Address,
+        guardian: Option<Address>,
+    ) -> Result<(), Error> {
+        owner.require_auth();
+
+        let mut policy: SpendPolicy = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Policy(owner.clone()))
+            .unwrap_or_else(default_policy);
+        policy.guardian = guardian.clone();
+
+        set_persistent(&env, &DataKey::Policy(owner.clone()), &policy);
+        bump_instance(&env);
+
+        GuardianUpdated { owner, guardian }.publish(&env);
         Ok(())
     }
 
@@ -570,6 +673,107 @@ impl TellaPolicyContract {
         token_client.transfer(&owner, &to, &amount);
 
         SendExecuted { owner, to, amount }.publish(&env);
+        Ok(SendResult::Executed)
+    }
+
+    /// Bounded multi-recipient batch USDC transfer (max 10 recipients) enforcing
+    /// outer-layer `owner.require_auth()`, freeze state, per-transfer cap, and
+    /// atomic rolling 24h daily cap.
+    pub fn batch_send(
+        env: Env,
+        owner: Address,
+        items: Vec<BatchTransferItem>,
+    ) -> Result<i128, Error> {
+        owner.require_auth();
+        require_not_paused(&env)?;
+
+        if items.is_empty() || items.len() > MAX_BATCH_RECIPIENTS {
+            return Err(Error::InvalidBatch);
+        }
+        if Self::is_frozen(env.clone(), owner.clone()) {
+            return Err(Error::AccountFrozen);
+        }
+
+        let token_id = read_token(&env)?;
+        let policy = Self::get_policy(env.clone(), owner.clone());
+
+        let mut total: i128 = 0;
+        for item in items.iter() {
+            if item.amount <= 0 {
+                return Err(Error::InvalidAmount);
+            }
+            if policy.max_single > 0 && item.amount > policy.max_single {
+                return Err(Error::ExceedsSingleLimit);
+            }
+            total = total.checked_add(item.amount).ok_or(Error::Overflow)?;
+        }
+
+        let now = env.ledger().timestamp();
+        let spend_key = DataKey::DailySpend(owner.clone());
+        let mut window: DailySpendWindow = env
+            .storage()
+            .persistent()
+            .get(&spend_key)
+            .unwrap_or(DailySpendWindow {
+                window_start: now,
+                spent: 0,
+            });
+        if now.saturating_sub(window.window_start) >= DAILY_WINDOW_SECS {
+            window.window_start = now;
+            window.spent = 0;
+        }
+        let next_spent = window.spent.checked_add(total).ok_or(Error::Overflow)?;
+        if policy.daily_limit > 0 && next_spent > policy.daily_limit {
+            return Err(Error::ExceedsDailyLimit);
+        }
+
+        // Effects before external interactions.
+        window.spent = next_spent;
+        set_persistent(&env, &spend_key, &window);
+        bump_instance(&env);
+
+        let token_client = token::Client::new(&env, &token_id);
+        for item in items.iter() {
+            token_client.transfer(&owner, &item.to, &item.amount);
+            SendExecuted {
+                owner: owner.clone(),
+                to: item.to,
+                amount: item.amount,
+            }
+            .publish(&env);
+        }
+
+        Ok(total)
+    }
+
+    /// Read-only dry-run simulator predicting whether `amount` would execute
+    /// immediately, trigger a timelocked hold, or be rejected by policy/freeze.
+    pub fn simulate_send(env: Env, owner: Address, amount: i128) -> Result<SendResult, Error> {
+        require_not_paused(&env)?;
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if Self::is_frozen(env.clone(), owner.clone()) {
+            return Err(Error::AccountFrozen);
+        }
+        let policy = Self::get_policy(env.clone(), owner.clone());
+        if policy.max_single > 0 && amount > policy.max_single {
+            return Err(Error::ExceedsSingleLimit);
+        }
+        let now = env.ledger().timestamp();
+        let window = Self::get_daily_spend(env.clone(), owner);
+        let current_spent = if now.saturating_sub(window.window_start) >= DAILY_WINDOW_SECS {
+            0
+        } else {
+            window.spent
+        };
+        let next_spent = current_spent.checked_add(amount).ok_or(Error::Overflow)?;
+        if policy.daily_limit > 0 && next_spent > policy.daily_limit {
+            return Err(Error::ExceedsDailyLimit);
+        }
+        if policy.hold_threshold > 0 && amount >= policy.hold_threshold {
+            return Ok(SendResult::Held(0));
+        }
         Ok(SendResult::Executed)
     }
 
@@ -900,6 +1104,21 @@ impl TellaPolicyContract {
                 window_start: 0,
                 spent: 0,
             })
+    }
+
+    /// Returns the total number of timelocked holds issued by this contract.
+    pub fn get_hold_count(env: Env) -> u64 {
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextHoldId)
+            .unwrap_or(1u64);
+        next_id.saturating_sub(1)
+    }
+
+    /// Returns the contract protocol version (Protocol 30 v1 = 30).
+    pub fn get_version(_env: Env) -> u32 {
+        30
     }
 }
 

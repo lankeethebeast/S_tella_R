@@ -3,7 +3,13 @@ import {
   verifyTelegramSecret,
   sendTelegramMessage,
   answerTelegramCallback,
+  answerTelegramInlineQuery,
 } from "@/lib/telegram/client";
+import {
+  buildPayDeepLink,
+  parseInlinePaymentQuery,
+  parsePayStartPayload,
+} from "@/lib/telegram/inline-pay";
 import { handleInbound } from "@/lib/messaging/inbound";
 import { titleForCallbackData } from "@/lib/agent/menus";
 import { upsertChannel, ChannelOwnedByAnotherUserError } from "@/lib/messaging/channels";
@@ -44,6 +50,12 @@ interface TelegramUpdate {
     message?: { message_id: number; chat: { id: number; type: string } };
     from?: { id: number; username?: string };
   };
+  /** Inline payment request (`@TellaStellarBot request 10`). */
+  inline_query?: {
+    id: string;
+    query: string;
+    from: { id: number; username?: string; first_name?: string };
+  };
 }
 
 export async function POST(request: Request) {
@@ -61,6 +73,37 @@ export async function POST(request: Request) {
     update = (await request.json()) as TelegramUpdate;
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+
+  if (update.inline_query) {
+    const iq = update.inline_query;
+    const parsed = parseInlinePaymentQuery(iq.query);
+    const handle = iq.from.username;
+    after(async () => {
+      if (!parsed || !handle) {
+        await answerTelegramInlineQuery(iq.id, []);
+        return;
+      }
+      const deepLink = buildPayDeepLink(handle, parsed.amountUsdc);
+      await answerTelegramInlineQuery(iq.id, [
+        {
+          type: "article",
+          id: `pay_${handle}_${parsed.amountUsdc}`,
+          title: `Request ${parsed.amountUsdc} USDC`,
+          description: `Share a Tella payment request link to @${handle}`,
+          input_message_content: {
+            message_text: `<b>Payment request:</b> ${parsed.amountUsdc} USDC to @${handle} via Tella Stellar.`,
+            parse_mode: "HTML",
+          },
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: `Pay ${parsed.amountUsdc} USDC`, url: deepLink }],
+            ],
+          },
+        },
+      ]);
+    });
+    return NextResponse.json({ ok: true });
   }
 
   const inbound = extractInbound(update);
@@ -100,6 +143,17 @@ export async function POST(request: Request) {
     if (inbound.callbackId) await answerTelegramCallback(inbound.callbackId);
 
     if (inbound.startToken) {
+      const payReq = parsePayStartPayload(inbound.startToken);
+      if (payReq) {
+        await handleInbound({
+          provider: "telegram",
+          externalId: inbound.chatId,
+          text: `send ${payReq.amountUsdc} usdc to @${payReq.handle}`,
+          messageId: inbound.messageId,
+          profileName: inbound.username,
+        });
+        return;
+      }
       await linkAccount({
         chatId: inbound.chatId,
         token: inbound.startToken,
@@ -115,6 +169,7 @@ export async function POST(request: Request) {
         text: inbound.text,
         messageId: inbound.messageId,
         profileName: inbound.username,
+        chatType: inbound.chatType,
       });
     } catch (err) {
       console.error("[telegram] inbound failed", { id: inbound.messageId, err });
@@ -126,6 +181,7 @@ export async function POST(request: Request) {
 
 interface InboundUpdate {
   chatId: string;
+  chatType: string;
   text: string;
   messageId: string;
   username: string | null;
@@ -146,6 +202,7 @@ interface InboundUpdate {
 function extractInbound(update: TelegramUpdate): InboundUpdate | null {
   const cb = update.callback_query;
   if (cb?.data && cb.message) {
+    if (cb.message.chat.type !== "private") return null;
     const title = titleForCallbackData(cb.data);
     // An id we no longer render — an old message tapped after a deploy that
     // renamed it. Acknowledged rather than answered, since guessing what a
@@ -156,6 +213,7 @@ function extractInbound(update: TelegramUpdate): InboundUpdate | null {
     }
     return {
       chatId: String(cb.message.chat.id),
+      chatType: cb.message.chat.type,
       text: title,
       // Deduped on the callback id, not the message id: the same message can
       // be tapped more than once and each tap is a real, separate intent.
@@ -180,6 +238,7 @@ function extractInbound(update: TelegramUpdate): InboundUpdate | null {
 
   return {
     chatId: String(message.chat.id),
+    chatType: message.chat.type,
     text: trimmed,
     messageId: String(update.update_id),
     username: message.from?.username ?? null,

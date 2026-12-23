@@ -551,6 +551,283 @@ fn delegate_authorized_and_revoked_emit_exact_xdr_topics() {
     );
 }
 
+#[test]
+fn set_guardian_rotates_and_clears_guardian_without_rewriting_spend_caps() {
+    let (env, _, owner, _, guardian1, guardian2, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    client.set_policy(&owner, &500_000_000, &1_000_000_000, &250_000_000, &86_400, &None);
+
+    // 1. Set initial guardian
+    client.set_guardian(&owner, &Some(guardian1.clone()));
+    let expected_set = GuardianUpdated {
+        owner: owner.clone(),
+        guardian: Some(guardian1.clone()),
+    };
+    assert_eq!(
+        env.events().all().filter_by_contract(&contract_id),
+        std::vec![expected_set.to_xdr(&env, &contract_id)],
+    );
+    let p1 = client.get_policy(&owner);
+    assert_eq!(p1.guardian, Some(guardian1.clone()));
+    assert_eq!(p1.max_single, 500_000_000);
+    assert_eq!(p1.daily_limit, 1_000_000_000);
+    assert_eq!(p1.hold_threshold, 250_000_000);
+    assert_eq!(p1.hold_duration_secs, 86_400);
+
+    // 2. Rotate to guardian2
+    client.set_guardian(&owner, &Some(guardian2.clone()));
+    assert_eq!(
+        client.try_freeze(&owner, &guardian1),
+        Err(Ok(Error::Unauthorized))
+    );
+    client.freeze(&owner, &guardian2);
+    assert!(client.is_frozen(&owner));
+    client.unfreeze(&owner);
+
+    // 3. Clear guardian while preserving spend caps
+    client.set_guardian(&owner, &None);
+    let expected_clear = GuardianUpdated {
+        owner: owner.clone(),
+        guardian: None,
+    };
+    assert_eq!(
+        env.events().all().filter_by_contract(&contract_id),
+        std::vec![expected_clear.to_xdr(&env, &contract_id)],
+    );
+    assert_eq!(
+        client.try_freeze(&owner, &guardian2),
+        Err(Ok(Error::Unauthorized))
+    );
+    let p_final = client.get_policy(&owner);
+    assert_eq!(p_final.guardian, None);
+    assert_eq!(p_final.max_single, 500_000_000);
+    assert_eq!(p_final.daily_limit, 1_000_000_000);
+}
+
+#[test]
+fn rolling_24h_window_boundary_at_86399_vs_86400_for_owner_and_delegate() {
+    let (env, _, owner, recipient, _, _, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    let delegate = Address::generate(&env);
+    let start = 1_700_000_000u64;
+
+    // 1. Owner window boundary
+    client.set_policy(&owner, &0, &100_000_000, &0, &86_400, &None);
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &100_000_000),
+        SendResult::Executed
+    );
+
+    // At t = start + 86_399 -> still inside current window -> ExceedsDailyLimit
+    env.ledger().set_timestamp(start + 86_399);
+    assert_eq!(
+        client.try_send_or_hold(&owner, &recipient, &1),
+        Err(Ok(Error::ExceedsDailyLimit))
+    );
+
+    // At t = start + 86_400 -> cleanly resets spent to new amount
+    env.ledger().set_timestamp(start + 86_400);
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &25_000_000),
+        SendResult::Executed
+    );
+    assert_eq!(client.get_daily_spend(&owner).spent, 25_000_000);
+    assert_eq!(client.get_daily_spend(&owner).window_start, start + 86_400);
+
+    // 2. Delegate window boundary
+    token.approve(&owner, &contract_id, &1_000_000_000, &100_000);
+    client.set_policy(&owner, &0, &500_000_000, &0, &86_400, &None);
+    let empty_allowlist: Vec<Address> = Vec::new(&env);
+    client.authorize_delegate(&owner, &delegate, &0, &40_000_000, &0, &empty_allowlist);
+
+    let del_start = start + 86_400;
+    client.delegated_send(&owner, &delegate, &recipient, &40_000_000);
+
+    // At t = del_start + 86_399 -> still inside delegate window -> ExceedsDailyLimit
+    env.ledger().set_timestamp(del_start + 86_399);
+    assert_eq!(
+        client.try_delegated_send(&owner, &delegate, &recipient, &1),
+        Err(Ok(Error::ExceedsDailyLimit))
+    );
+
+    // At t = del_start + 86_400 -> cleanly resets delegate spent to new amount
+    env.ledger().set_timestamp(del_start + 86_400);
+    client.delegated_send(&owner, &delegate, &recipient, &15_000_000);
+    let del_window = client.get_delegate_daily_spend(&owner, &delegate);
+    assert_eq!(del_window.spent, 15_000_000);
+    assert_eq!(del_window.window_start, del_start + 86_400);
+}
+
+#[test]
+fn set_policy_enforces_max_hold_duration_without_state_mutation() {
+    let (env, _, owner, _, _, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    let max_duration = 7 * 86_400u64;
+
+    // Accepting exactly MAX_HOLD_DURATION_SECS (7 days) succeeds
+    client.set_policy(&owner, &100_000_000, &500_000_000, &50_000_000, &max_duration, &None);
+    let saved = client.get_policy(&owner);
+    assert_eq!(saved.hold_duration_secs, max_duration);
+    assert_eq!(saved.max_single, 100_000_000);
+
+    // Rejecting MAX_HOLD_DURATION_SECS + 1 returns InvalidPolicy with zero state mutation
+    assert_eq!(
+        client.try_set_policy(
+            &owner,
+            &999_000_000,
+            &999_000_000,
+            &999_000_000,
+            &(max_duration + 1),
+            &None,
+        ),
+        Err(Ok(Error::InvalidPolicy))
+    );
+    let after = client.get_policy(&owner);
+    assert_eq!(after, saved);
+}
+
+#[test]
+fn get_hold_count_and_get_version_report_accurately() {
+    let (env, _, owner, recipient, _, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    assert_eq!(client.get_version(), 30);
+    assert_eq!(client.get_hold_count(), 0);
+
+    client.set_policy(&owner, &0, &0, &100_000_000, &86_400, &None);
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &100_000_000),
+        SendResult::Held(1)
+    );
+    assert_eq!(client.get_hold_count(), 1);
+
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &150_000_000),
+        SendResult::Held(2)
+    );
+    assert_eq!(client.get_hold_count(), 2);
+}
+
+#[test]
+fn two_step_admin_transfer_emits_events_and_enforces_pending_auth() {
+    let (env, admin, _, _, _, new_admin, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    // Accepting with no pending admin must fail with Unauthorized
+    assert_eq!(client.try_accept_admin(), Err(Ok(Error::Unauthorized)));
+
+    // Step 1: current admin proposes new_admin
+    client.propose_admin(&new_admin);
+    let expected_proposed = AdminProposed {
+        current_admin: admin.clone(),
+        pending_admin: new_admin.clone(),
+    };
+    assert_eq!(
+        env.events().all().filter_by_contract(&contract_id),
+        std::vec![expected_proposed.to_xdr(&env, &contract_id)],
+    );
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+    assert_eq!(client.get_admin(), admin);
+
+    // Step 2: new_admin accepts and becomes Admin
+    client.accept_admin();
+    let expected_transferred = AdminTransferred {
+        old_admin: admin,
+        new_admin: new_admin.clone(),
+    };
+    assert_eq!(
+        env.events().all().filter_by_contract(&contract_id),
+        std::vec![expected_transferred.to_xdr(&env, &contract_id)],
+    );
+    assert_eq!(client.get_admin(), new_admin);
+    assert_eq!(client.get_pending_admin(), None);
+
+    // Verify new_admin can now pause the contract
+    client.pause();
+    assert!(client.is_paused());
+}
+
+#[test]
+fn batch_send_and_simulate_send_enforce_bounds_caps_and_auth() {
+    let (env, _, owner, r1, _, r2, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+
+    client.set_policy(&owner, &100_000_000, &150_000_000, &80_000_000, &86_400, &None);
+
+    // Dry-run simulator predictions
+    assert_eq!(client.simulate_send(&owner, &50_000_000), SendResult::Executed);
+    assert_eq!(client.simulate_send(&owner, &80_000_000), SendResult::Held(0));
+    assert_eq!(
+        client.try_simulate_send(&owner, &101_000_000),
+        Err(Ok(Error::ExceedsSingleLimit))
+    );
+
+    // Rejects empty batch and >10 recipients
+    let empty: Vec<BatchTransferItem> = Vec::new(&env);
+    assert_eq!(client.try_batch_send(&owner, &empty), Err(Ok(Error::InvalidBatch)));
+
+    let mut eleven = Vec::new(&env);
+    for _ in 0..11 {
+        eleven.push_back(BatchTransferItem {
+            to: Address::generate(&env),
+            amount: 1_000_000,
+        });
+    }
+    assert_eq!(client.try_batch_send(&owner, &eleven), Err(Ok(Error::InvalidBatch)));
+
+    // Valid batch of 2 recipients (60 + 40 = 100 <= 150 daily cap)
+    let items = soroban_sdk::vec![
+        &env,
+        BatchTransferItem { to: r1.clone(), amount: 60_000_000 },
+        BatchTransferItem { to: r2.clone(), amount: 40_000_000 },
+    ];
+    let total = client.batch_send(&owner, &items);
+    assert_eq!(total, 100_000_000);
+    assert_eq!(token.balance(&r1), 60_000_000);
+    assert_eq!(token.balance(&r2), 40_000_000);
+    assert_eq!(client.get_daily_spend(&owner).spent, 100_000_000);
+
+    // Another 60M exceeds 150M daily cap atomically
+    let over = soroban_sdk::vec![
+        &env,
+        BatchTransferItem { to: r1.clone(), amount: 60_000_000 },
+    ];
+    assert_eq!(
+        client.try_batch_send(&owner, &over),
+        Err(Ok(Error::ExceedsDailyLimit))
+    );
+}
+
+#[test]
+#[ignore = "Requires a live Testnet ledger snapshot generated via `stellar snapshot create`"]
+fn fork_rehearsal_from_testnet_ledger_snapshot() {
+    let snapshot_path = std::env::var("TELLA_FORK_SNAPSHOT_PATH")
+        .unwrap_or_else(|_| "test_snapshots/testnet_fork.json".into());
+    let env = Env::from_ledger_snapshot_file(&snapshot_path);
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(token_admin);
+    let token_id = sac.address();
+    StellarAssetClient::new(&env, &token_id).mint(&owner, &1_000_000_000i128);
+
+    let contract_id = env.register(TellaPolicyContract, (&admin, &token_id));
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    client.set_policy(&owner, &500_000_000, &1_000_000_000, &0, &86_400, &None);
+
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &100_000_000),
+        SendResult::Executed
+    );
+}
+
 mod prop_invariants {
     use super::*;
     use proptest::prelude::*;
@@ -681,7 +958,7 @@ mod prop_delegate_caps {
             let res = client.try_delegated_send(&owner, &delegate, &recipient, &send_amount);
 
             if delegate_can_send {
-                prop_assert_eq!(res, Ok(()));
+                prop_assert_eq!(res, Ok(Ok(())));
                 prop_assert_eq!(token.balance(&recipient), send_amount);
                 prop_assert_eq!(client.get_delegate_daily_spend(&owner, &delegate).spent, send_amount);
                 prop_assert_eq!(client.get_daily_spend(&owner).spent, send_amount);
@@ -751,7 +1028,7 @@ mod prop_delegate_caps {
             let before_expiry = client.try_delegated_send(&owner, &delegate, &recipient, &send_amount);
             let can_send_before = send_amount <= delegate_max_single && send_amount <= delegate_daily_limit;
             if can_send_before {
-                prop_assert_eq!(before_expiry, Ok(()));
+                prop_assert_eq!(before_expiry, Ok(Ok(())));
             }
 
             // At/after expiry: must fail with DelegateExpired
@@ -776,7 +1053,7 @@ mod prop_delegate_caps {
             let mut allowed = Vec::new(&env);
             let mut not_allowed = Vec::new(&env);
 
-            for i in 0..allowlist_size {
+            for _ in 0..allowlist_size {
                 allowed.push_back(Address::generate(&env));
             }
             for _ in 0..3 {
@@ -788,7 +1065,7 @@ mod prop_delegate_caps {
             // Allowed recipients should succeed
             for recipient in allowed.iter() {
                 let res = client.try_delegated_send(&owner, &delegate, &recipient, &send_amount);
-                prop_assert_eq!(res, Ok(()));
+                prop_assert_eq!(res, Ok(Ok(())));
             }
 
             // Not-allowed recipients should fail
@@ -839,7 +1116,7 @@ mod prop_delegate_caps {
 
             // Before revocation: should succeed
             let before = client.try_delegated_send(&owner, &delegate, &recipient, &send_amount);
-            prop_assert_eq!(before, Ok(()));
+            prop_assert_eq!(before, Ok(Ok(())));
 
             // Revoke
             client.revoke_delegate(&owner, &delegate);

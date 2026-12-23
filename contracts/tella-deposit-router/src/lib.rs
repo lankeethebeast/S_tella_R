@@ -48,6 +48,8 @@ pub enum DataKey {
     Paused,
     /// Cumulative routed + credited USDC volume in stroops (instance storage).
     TotalVolume,
+    /// Optional `TellaPolicyContract` address for freeze checks on claims (instance storage).
+    PolicyContract,
     /// Deterministic 64-bit muxed_id -> active user wallet address (persistent storage).
     Route(u64),
     /// Virtual sub-balance for unactivated muxed_ids in stroops (persistent storage).
@@ -75,6 +77,7 @@ pub enum Error {
     NothingToClaim = 6,
     Unauthorized = 7,
     Overflow = 8,
+    RecipientFrozen = 9,
 }
 
 #[contractevent]
@@ -187,6 +190,21 @@ fn require_not_paused(env: &Env) -> Result<(), Error> {
     Ok(())
 }
 
+fn is_recipient_frozen(env: &Env, recipient: &Address) -> bool {
+    let policy_addr: Option<Address> = env.storage().instance().get(&DataKey::PolicyContract);
+    match policy_addr {
+        None => false,
+        Some(addr) => {
+            use soroban_sdk::{IntoVal, Symbol};
+            env.invoke_contract::<bool>(
+                &addr,
+                &Symbol::new(env, "is_frozen"),
+                soroban_sdk::vec![env, recipient.clone().into_val(env)],
+            )
+        }
+    }
+}
+
 #[contract]
 pub struct TellaDepositRouter;
 
@@ -228,7 +246,7 @@ impl TellaDepositRouter {
         if muxed_ids.len() != recipients.len() {
             return Err(Error::InvalidAmount);
         }
-        if muxed_ids.len() > 20 || muxed_ids.len() == 0 {
+        if muxed_ids.len() > 20 || muxed_ids.is_empty() {
             return Err(Error::InvalidAmount);
         }
 
@@ -247,6 +265,29 @@ impl TellaDepositRouter {
             .publish(&env);
         }
         bump_instance(&env);
+        Ok(())
+    }
+
+    /// Self-custodial route rotation: allows the current registered recipient
+    /// of `muxed_id` to rotate their route to `new_recipient` without admin intervention.
+    pub fn rotate_route(env: Env, muxed_id: u64, new_recipient: Address) -> Result<(), Error> {
+        require_not_paused(&env)?;
+
+        let current_route: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Route(muxed_id))
+            .ok_or(Error::Unauthorized)?;
+        current_route.require_auth();
+
+        set_persistent(&env, &DataKey::Route(muxed_id), &new_recipient);
+        bump_instance(&env);
+
+        RouteRegistered {
+            muxed_id,
+            recipient: new_recipient,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -360,6 +401,9 @@ impl TellaDepositRouter {
         if !is_admin && !is_registered_owner {
             return Err(Error::Unauthorized);
         }
+        if is_recipient_frozen(&env, &recipient) {
+            return Err(Error::RecipientFrozen);
+        }
 
         let bal_key = DataKey::VirtualBalance(muxed_id);
         let amount: i128 = env.storage().persistent().get(&bal_key).unwrap_or(0);
@@ -404,6 +448,26 @@ impl TellaDepositRouter {
         bump_instance(&env);
         RouterUnpausedEvent { admin }.publish(&env);
         Ok(())
+    }
+
+    /// Configures or clears the optional `TellaPolicyContract` address used to
+    /// check `is_frozen(recipient)` during virtual-balance claims.
+    pub fn set_policy_contract(
+        env: Env,
+        policy_contract: Option<Address>,
+    ) -> Result<(), Error> {
+        let admin = read_admin(&env)?;
+        admin.require_auth();
+        match policy_contract {
+            Some(addr) => env.storage().instance().set(&DataKey::PolicyContract, &addr),
+            None => env.storage().instance().remove(&DataKey::PolicyContract),
+        }
+        bump_instance(&env);
+        Ok(())
+    }
+
+    pub fn get_policy_contract(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PolicyContract)
     }
 
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
@@ -625,13 +689,13 @@ mod test {
 
         client.batch_register_routes(&muxed_ids, &recipients);
 
+        // Verify events published for each route before subsequent read calls reset env.events()
+        let events = env.events().all().filter_by_contract(&client.address);
+        assert_eq!(events.events().len(), 3);
+
         assert_eq!(client.get_route(&100), Some(recipients.get(0).unwrap()));
         assert_eq!(client.get_route(&101), Some(recipients.get(1).unwrap()));
         assert_eq!(client.get_route(&102), Some(recipients.get(2).unwrap()));
-
-        // Verify events published for each route
-        let events = env.events().all().filter_by_contract(&client.address);
-        assert_eq!(events.len(), 3);
     }
 
     #[test]
@@ -664,8 +728,12 @@ mod test {
     fn batch_register_routes_rejects_over_20() {
         let (env, client, _admin, _token_id, _sender, _recipient) = setup();
 
-        let muxed_ids: soroban_sdk::Vec<u64> = (0..21).collect();
-        let recipients: soroban_sdk::Vec<Address> = (0..21).map(|_| Address::generate(&env)).collect();
+        let mut muxed_ids = soroban_sdk::Vec::new(&env);
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        for i in 0..21u64 {
+            muxed_ids.push_back(i);
+            recipients.push_back(Address::generate(&env));
+        }
 
         assert_eq!(
             client.try_batch_register_routes(&muxed_ids, &recipients),
@@ -677,13 +745,204 @@ mod test {
     fn batch_register_routes_accepts_exactly_20() {
         let (env, client, _admin, _token_id, _sender, _recipient) = setup();
 
-        let muxed_ids: soroban_sdk::Vec<u64> = (0..20).collect();
-        let recipients: soroban_sdk::Vec<Address> = (0..20).map(|_| Address::generate(&env)).collect();
+        let mut muxed_ids = soroban_sdk::Vec::new(&env);
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        for i in 0..20u64 {
+            muxed_ids.push_back(i);
+            recipients.push_back(Address::generate(&env));
+        }
 
         client.batch_register_routes(&muxed_ids, &recipients);
 
-        for i in 0..20 {
-            assert_eq!(client.get_route(&i), Some(recipients.get(i).unwrap()));
+        for i in 0..20u64 {
+            assert_eq!(client.get_route(&i), Some(recipients.get(i as u32).unwrap()));
         }
+    }
+
+    #[contract]
+    pub struct MockPolicyContract;
+
+    #[contractimpl]
+    impl MockPolicyContract {
+        pub fn set_frozen(env: Env, owner: Address, frozen: bool) {
+            env.storage().persistent().set(&owner, &frozen);
+        }
+        pub fn is_frozen(env: Env, owner: Address) -> bool {
+            env.storage().persistent().get(&owner).unwrap_or(false)
+        }
+    }
+
+    #[test]
+    fn rotate_route_allows_owner_self_custody_and_blocks_unregistered() {
+        let (env, client, _admin, token_id, sender, original_owner) = setup();
+        let new_owner = Address::generate(&env);
+        let muxed_id = 555u64;
+
+        // Rotating an unregistered muxed_id must fail with Unauthorized.
+        assert_eq!(
+            client.try_rotate_route(&muxed_id, &new_owner),
+            Err(Ok(Error::Unauthorized))
+        );
+
+        // Admin registers initial route for original_owner.
+        client.register_route(&muxed_id, &original_owner);
+
+        // Original owner rotates route to new_owner with explicit owner auth.
+        client
+            .mock_auths(&[MockAuth {
+                address: &original_owner,
+                invoke: &MockAuthInvoke {
+                    contract: &client.address,
+                    fn_name: "rotate_route",
+                    args: (muxed_id, new_owner.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .rotate_route(&muxed_id, &new_owner);
+
+        assert_eq!(client.get_route(&muxed_id), Some(new_owner.clone()));
+
+        // Subsequent deposits route directly to new_owner.
+        env.mock_all_auths();
+        let target = MuxedAddress::new(client.address.clone(), muxed_id);
+        assert_eq!(
+            client.deposit(&sender, &target, &(15 * USDC)),
+            DepositOutcome::Routed(muxed_id)
+        );
+        let token = TokenClient::new(&env, &token_id);
+        assert_eq!(token.balance(&new_owner), 15 * USDC);
+        assert_eq!(token.balance(&original_owner), 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn rotate_route_rejects_hijack_by_non_owner() {
+        let (env, client, _admin, _token_id, _sender, original_owner) = setup();
+        let attacker = Address::generate(&env);
+        let muxed_id = 777u64;
+
+        client.register_route(&muxed_id, &original_owner);
+
+        // Attacker signs rotate_route instead of original_owner -> must panic on auth check.
+        client
+            .mock_auths(&[MockAuth {
+                address: &attacker,
+                invoke: &MockAuthInvoke {
+                    contract: &client.address,
+                    fn_name: "rotate_route",
+                    args: (muxed_id, attacker.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .rotate_route(&muxed_id, &attacker);
+    }
+
+    mod prop_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn prop_conservation_of_usdc_across_deposits_routes_and_claims(
+                muxed_id in 1u64..=10_000u64,
+                first in 1i128..=200_000_000i128,
+                second in 1i128..=200_000_000i128,
+                register_before_first in any::<bool>(),
+            ) {
+                let (_env, client, admin, token_id, sender, recipient) = setup();
+                let token = TokenClient::new(&_env, &token_id);
+                let target = MuxedAddress::new(client.address.clone(), muxed_id);
+
+                let initial_total =
+                    token.balance(&sender) + token.balance(&client.address) + token.balance(&recipient);
+
+                if register_before_first {
+                    client.register_route(&muxed_id, &recipient);
+                }
+
+                client.deposit(&sender, &target, &first);
+                let mid_total =
+                    token.balance(&sender) + token.balance(&client.address) + token.balance(&recipient);
+                prop_assert_eq!(mid_total, initial_total);
+
+                // Clear route so the second deposit always credits virtual balance
+                client.clear_route(&muxed_id);
+                client.deposit(&sender, &target, &second);
+
+                let expected_virtual = if register_before_first { second } else { first + second };
+                prop_assert_eq!(client.get_virtual_balance(&muxed_id), expected_virtual);
+
+                let claimed = client.claim(&admin, &muxed_id, &recipient);
+                prop_assert_eq!(claimed, expected_virtual);
+
+                let final_total =
+                    token.balance(&sender) + token.balance(&client.address) + token.balance(&recipient);
+                prop_assert_eq!(final_total, initial_total);
+                prop_assert_eq!(token.balance(&client.address), 0);
+                prop_assert_eq!(token.balance(&recipient), first + second);
+            }
+
+            #[test]
+            fn prop_virtual_balance_monotonic_and_resets_to_zero_on_claim(
+                muxed_id in 1u64..=10_000u64,
+                d1 in 1i128..=100_000_000i128,
+                d2 in 1i128..=100_000_000i128,
+                d3 in 1i128..=100_000_000i128,
+            ) {
+                let (_env, client, admin, _token_id, sender, recipient) = setup();
+                let target = MuxedAddress::new(client.address.clone(), muxed_id);
+
+                prop_assert_eq!(client.get_virtual_balance(&muxed_id), 0);
+
+                client.deposit(&sender, &target, &d1);
+                let b1 = client.get_virtual_balance(&muxed_id);
+                prop_assert_eq!(b1, d1);
+
+                client.deposit(&sender, &target, &d2);
+                let b2 = client.get_virtual_balance(&muxed_id);
+                prop_assert!(b2 > b1);
+                prop_assert_eq!(b2, d1 + d2);
+
+                client.deposit(&sender, &target, &d3);
+                let b3 = client.get_virtual_balance(&muxed_id);
+                prop_assert!(b3 > b2);
+                prop_assert_eq!(b3, d1 + d2 + d3);
+
+                let claimed = client.claim(&admin, &muxed_id, &recipient);
+                prop_assert_eq!(claimed, d1 + d2 + d3);
+                prop_assert_eq!(client.get_virtual_balance(&muxed_id), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_contract_policy_freeze_blocks_router_claim_until_unfrozen() {
+        let (env, router, admin, _token_id, sender, recipient) = setup();
+        let policy_id = env.register(MockPolicyContract, ());
+        let policy = MockPolicyContractClient::new(&env, &policy_id);
+
+        // Link router to policy contract
+        router.set_policy_contract(&Some(policy_id.clone()));
+        assert_eq!(router.get_policy_contract(), Some(policy_id));
+
+        let muxed_id = 888u64;
+        let target = MuxedAddress::new(router.address.clone(), muxed_id);
+        router.deposit(&sender, &target, &(25 * USDC));
+
+        // Freeze recipient -> router claim must fail with RecipientFrozen
+        policy.set_frozen(&recipient, &true);
+        assert_eq!(
+            router.try_claim(&admin, &muxed_id, &recipient),
+            Err(Ok(Error::RecipientFrozen))
+        );
+        assert_eq!(router.get_virtual_balance(&muxed_id), 25 * USDC);
+
+        // Unfreeze recipient -> router claim succeeds
+        policy.set_frozen(&recipient, &false);
+        let claimed = router.claim(&admin, &muxed_id, &recipient);
+        assert_eq!(claimed, 25 * USDC);
+        assert_eq!(router.get_virtual_balance(&muxed_id), 0);
     }
 }

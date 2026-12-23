@@ -29,13 +29,20 @@ import {
 } from "@/lib/beneficiaries/repository";
 import { listRecentTransactions } from "@/lib/transactions/repository";
 import { getWalletBalances } from "@/lib/wallet/stellar";
-import { isMainnet } from "@/lib/wallet/network";
+import { isMainnet, stellarNetwork } from "@/lib/wallet/network";
+import { listChannels } from "@/lib/messaging/channels";
+import { userHasCredential } from "@/lib/webauthn/repository";
 import { getUsdToNgnRate, usdToNgn } from "@/lib/fx/naira";
 import { checkSendLimits, formatLimitFailure } from "@/lib/sends/limits";
 import { isResetRequest } from "@/lib/agent/detect-reset-request";
 import { isFreezeRequest } from "@/lib/agent/detect-freeze-request";
 import { isUnfreezeRequest } from "@/lib/agent/detect-unfreeze-request";
-import { gateSpend, gateWalletReady, isFrozen } from "@/lib/users/wallet-gate";
+import {
+  gateSpend,
+  gateWalletReady,
+  isFrozen,
+  walletGateRemediation,
+} from "@/lib/users/wallet-gate";
 import { freezeAccount } from "@/lib/users/freeze";
 import { cancelHeldSend, listHoldingForUser } from "@/lib/held_sends/repository";
 import { factorCount, factorsPredating } from "@/lib/auth/factors";
@@ -53,9 +60,21 @@ import {
   buildUserMuxedDeposit,
   getDepositRouterContractId,
 } from "@/lib/wallet/muxed-deposit";
+import { formatHoldCountdown } from "@/lib/held_sends/repository";
+import {
+  parseDelegateArgs,
+  parseRevokeDelegateArgs,
+} from "@/lib/wallet/delegate-command";
+import { listTransactionsLast30Days } from "@/lib/transactions/repository";
+import {
+  formatActivityCsv,
+  formatActivityJson,
+} from "@/lib/transactions/export-statement";
+import { sendTelegramDocument } from "@/lib/telegram/client";
+import { formatUserLimitsSummary } from "@/lib/sends/limits";
 import { checkConfidence, sanitizeModelReply } from "@/lib/agent/confidence";
 import { nextQuestionFor } from "@/lib/sendam-ai/flows";
-import { REPLIES, pickReply } from "@/lib/agent/replies";
+import { REPLIES, pickReply, formatAccountStatus } from "@/lib/agent/replies";
 import { PROVIDERS } from "@/lib/messaging/providers";
 import type { MessageProvider } from "@/lib/messaging/processed-messages";
 import {
@@ -81,7 +100,10 @@ import {
   isValidBeneficiaryLabel,
   readConfirmReply,
 } from "@/lib/agent/beneficiary-flow";
-import { hasCommandKeyword } from "@/lib/agent/detect-command-keyword";
+import {
+  hasCommandKeyword,
+  isStatusRequest,
+} from "@/lib/agent/detect-command-keyword";
 import {
   ABANDONED_REPLY,
   amountPrompt,
@@ -227,6 +249,10 @@ export async function handleIncomingMessage(
   if (isTelegramLinkRequest(command)) return handleTelegramLinkRequest(user, origin);
 
   if (isGoogleLinkRequest(command)) return handleGoogleLinkRequest(user, origin);
+
+  // Read-only, so it answers without disturbing a flow in progress. Above the
+  // flows so "/status" is never taken as a recipient or a beneficiary name.
+  if (isStatusRequest(text)) return { reply: await getStatusReply(user) };
 
   // Sits below the kill switch and above the decoder-backed flows. Below,
   // because someone mid-send whose phone has just been taken must reach
@@ -753,6 +779,201 @@ async function handleOnboardedUser({
     };
   }
 
+  // `/holds` command: list active 24h timelocked holds with 1-tap Cancel buttons.
+  const normalizedHolds = stripCommandPrefix(trimmed).toLowerCase();
+  if (normalizedHolds === "holds" || normalizedHolds === "active holds") {
+    const holds = await listHoldingForUser(user.id);
+    if (holds.length === 0) {
+      return {
+        reply: `You have no active 24h held transfers right now, ${name}.`,
+      };
+    }
+
+    const lines = [`*Active 24h Timelocked Holds (${holds.length})*`, ""];
+    const choices = holds.slice(0, 3).map((h, idx) => {
+      const recipientLabel =
+        h.payload.recipientName ||
+        h.payload.recipientWhatsappNumber ||
+        `${h.payload.recipientAddress.slice(0, 6)}…${h.payload.recipientAddress.slice(-4)}`;
+      const remaining = formatHoldCountdown(h.release_at);
+      lines.push(
+        `${idx + 1}. *${h.payload.amount} USDC* → ${recipientLabel} (unlocks in ${remaining})`,
+      );
+      return {
+        id: `cancel_hold:${h.id}`,
+        title: `Cancel hold ${h.id.slice(0, 8)}`,
+      };
+    });
+    lines.push("", "Tap a button below or reply `cancel hold <id>` to cancel and keep your funds.");
+
+    return {
+      reply: lines.join("\n"),
+      choices,
+    };
+  }
+
+  if (normalizedHolds.startsWith("cancel hold ")) {
+    const targetPrefix = normalizedHolds.slice("cancel hold ".length).trim();
+    const holds = await listHoldingForUser(user.id);
+    const match = holds.find(
+      (h) => h.id === targetPrefix || h.id.startsWith(targetPrefix),
+    );
+    if (!match) {
+      return {
+        reply: `I couldn't find an active hold matching \`${targetPrefix}\`, ${name}.`,
+      };
+    }
+    const cancelled = await cancelHeldSend({ id: match.id, cancelledBy: "user" });
+    return {
+      reply: cancelled
+        ? `Cancelled your held transfer of *${match.payload.amount} USDC*. Your funds remain safely in your wallet.`
+        : `That hold is already releasing or was already cancelled.`,
+    };
+  }
+
+  // CAP-71 `/delegate` and `/revoke-delegate` commands: always require
+  // out-of-band `/confirm/[token]` Passkey/PIN verification.
+  const lowerTrimmed = trimmed.toLowerCase();
+  if (lowerTrimmed === "/delegate" || lowerTrimmed.startsWith("/delegate ")) {
+    const rawArgs = trimmed.slice("/delegate".length).trim();
+    const parsed = parseDelegateArgs(rawArgs);
+    if ("error" in parsed) {
+      return {
+        reply: [
+          `*CAP-71 Delegated Agent Authorization*`,
+          "",
+          parsed.error,
+          "",
+          "For your safety, delegate authorizations always require out-of-band Passkey or PIN confirmation.",
+        ].join("\n"),
+      };
+    }
+    const token = await createResetToken(user.id, "pin_reset", origin);
+    const baseUrl = (process.env.APP_BASE_URL || "https://s-tella-r.vercel.app").replace(/\/$/, "");
+    const confirmUrl = `${baseUrl}/confirm/${token.id}`;
+    return {
+      reply: [
+        `*Confirm CAP-71 Delegate Authorization*`,
+        "",
+        `Delegate: \`${parsed.delegateAddress}\``,
+        `Single-tx cap: *${parsed.maxSingleUsdc} USDC*`,
+        `24h daily cap: *${parsed.dailyLimitUsdc} USDC*`,
+        `Expiry: *${parsed.expiryHours === 0 ? "No expiry" : `${parsed.expiryHours}h`}*`,
+        "",
+        `Confirm with Passkey or PIN here (never authorized from chat text alone):`,
+        confirmUrl,
+      ].join("\n"),
+    };
+  }
+
+  if (
+    lowerTrimmed === "/revoke-delegate" ||
+    lowerTrimmed.startsWith("/revoke-delegate ")
+  ) {
+    const rawArgs = trimmed.slice("/revoke-delegate".length).trim();
+    const parsed = parseRevokeDelegateArgs(rawArgs);
+    if ("error" in parsed) {
+      return { reply: parsed.error };
+    }
+    const token = await createResetToken(user.id, "pin_reset", origin);
+    const baseUrl = (process.env.APP_BASE_URL || "https://s-tella-r.vercel.app").replace(/\/$/, "");
+    const confirmUrl = `${baseUrl}/confirm/${token.id}`;
+    return {
+      reply: [
+        `*Confirm Delegate Revocation*`,
+        "",
+        `Delegate: \`${parsed.delegateAddress}\``,
+        "",
+        `Confirm with Passkey or PIN to revoke immediately:`,
+        confirmUrl,
+      ].join("\n"),
+    };
+  }
+
+  // `/receive` command: returns copyable Stellar USDC address alongside QR card URL.
+  if (stripCommandPrefix(trimmed).toLowerCase() === "receive") {
+    if (!user.wallet_address) {
+      return { reply: pickReply(REPLIES.walletNotReady, { name }) };
+    }
+    const baseUrl = (process.env.APP_BASE_URL || "https://s-tella-r.vercel.app").replace(/\/$/, "");
+    const qrImageUrl = `${baseUrl}/api/notifications/receive-qr?address=${encodeURIComponent(user.wallet_address)}`;
+    return {
+      reply: [
+        `*Receive Stellar USDC (${name})*`,
+        "",
+        `\`${user.wallet_address}\``,
+        "",
+        `Scannable QR card: ${qrImageUrl}`,
+      ].join("\n"),
+      followUp: user.wallet_address,
+    };
+  }
+
+  // `/export-summary [json]` command: strictly scoped 30-day CSV/JSON activity statement.
+  const lowerExport = trimmed.toLowerCase();
+  if (
+    lowerExport === "/export-summary" ||
+    lowerExport === "/export-summary csv" ||
+    lowerExport === "/export-summary json"
+  ) {
+    const asJson = lowerExport.endsWith("json");
+    const rows = await listTransactionsLast30Days(user.id);
+    if (rows.length === 0) {
+      return {
+        reply: `You have no Stellar USDC activity in the last 30 days to export, ${name}.`,
+      };
+    }
+
+    const content = asJson ? formatActivityJson(rows) : formatActivityCsv(rows);
+    const filename = `tella-statement-30d.${asJson ? "json" : "csv"}`;
+    const mimeType = asJson ? "application/json" : "text/csv";
+
+    if (origin === "telegram" && user.whatsapp_number.startsWith("tg:")) {
+      const chatId = user.whatsapp_number.slice(3);
+      try {
+        await sendTelegramDocument({
+          to: chatId,
+          filename,
+          content,
+          mimeType,
+          caption: `Your 30-day Stellar USDC activity statement (${rows.length} entries).`,
+        });
+        return {
+          reply: `Sent your 30-day ${asJson ? "JSON" : "CSV"} activity statement (${rows.length} entries).`,
+        };
+      } catch (err) {
+        console.warn("[agent] sendTelegramDocument failed", { err });
+      }
+    }
+
+    return {
+      reply: `Your 30-day activity statement has *${rows.length}* entries. Run \`/export-summary\` from Telegram to receive the downloadable \`${filename}\` file.`,
+    };
+  }
+
+  // Cross-channel linking (`link whatsapp` / `link telegram`) via single-use 5-minute token.
+  const lowerLink = stripCommandPrefix(trimmed).toLowerCase();
+  if (lowerLink === "link whatsapp" || lowerLink === "link telegram") {
+    const isWhatsApp = lowerLink === "link whatsapp";
+    const kind = isWhatsApp ? "link_whatsapp" : "link_telegram";
+    const token = await createResetToken(user.id, kind, origin, 5);
+    const baseUrl = (process.env.APP_BASE_URL || "https://s-tella-r.vercel.app").replace(/\/$/, "");
+    const linkUrl = `${baseUrl}/security/${token.id}`;
+    return {
+      reply: [
+        `*Link ${isWhatsApp ? "WhatsApp" : "Telegram"} to your Tella wallet*`,
+        "",
+        "Open this single-use link within 5 minutes and verify with your Passkey or PIN:",
+        linkUrl,
+      ].join("\n"),
+    };
+  }
+
+  // `/limits` command: show single-send ceiling, hold threshold, and remaining 24h allowance.
+  if (stripCommandPrefix(trimmed).toLowerCase() === "limits") {
+    const summary = await formatUserLimitsSummary(user.id, name);
+    return { reply: summary };
+  }
   // Tier 0. Taps on our own buttons and the handful of unambiguous typed
   // commands never leave this server: no latency, no cost, and no dependency
   // on a service that may be the thing that is broken. Returns null whenever
@@ -1050,10 +1271,7 @@ async function advanceSendFlow({
   const gate = gateSpend(user);
   if (!gate.ok) {
     if (pendingId) await deletePending(pendingId);
-    if (gate.reason === "frozen") return frozenReply(firstName(user));
-    return {
-      reply: "Your wallet isn't ready yet. Once it's set up you'll be able to send.",
-    };
+    return { reply: walletGateRemediation(gate.reason, firstName(user)) };
   }
 
   // A seeded amount comes from the decoder and is only as good as the decoder.
@@ -1375,11 +1593,7 @@ async function startSendFlow({
 
   const gate = gateSpend(user);
   if (!gate.ok) {
-    if (gate.reason === "frozen") return frozenReply(firstName(user));
-    return {
-      reply:
-        "Your wallet isn't ready yet. Once it's set up you'll be able to send.",
-    };
+    return { reply: walletGateRemediation(gate.reason, firstName(user)) };
   }
 
   let recipientAddress: string;
@@ -1594,15 +1808,7 @@ function buildUnfreezeUrl(token: string): string {
  * three times rather than three different things.
  */
 function frozenReply(name: string): HandlerResult {
-  return {
-    reply: [
-      `Your account is frozen, ${name}, so I can't send anything.`,
-      "",
-      "Nothing has left your wallet. You can still check your balance and receive money.",
-      "",
-      "Reply *unfreeze* when you want it lifted and I'll walk you through it.",
-    ].join("\n"),
-  };
+  return { reply: walletGateRemediation("frozen", name) };
 }
 
 /**
@@ -2012,6 +2218,42 @@ async function getBalanceReply(
   return {
     reply: [pickReply(REPLIES.balanceIntro, { name }), "", ...lines].join("\n"),
   };
+}
+
+/**
+ * Every lookup is independent and best-effort: a Horizon or database hiccup
+ * marks that one line unknown instead of hiding the freeze state.
+ */
+async function getStatusReply(user: tellaUser): Promise<string> {
+  const lookup = async <T>(label: string, read: () => Promise<T>): Promise<T | null> => {
+    try {
+      return await read();
+    } catch (err) {
+      console.error(`[status] ${label} lookup failed`, { userId: user.id, err });
+      return null;
+    }
+  };
+
+  const ready = gateWalletReady(user);
+  const [channels, balances, passkeyEnrolled] = await Promise.all([
+    lookup("channel", () => listChannels(user.id)),
+    ready.ok ? lookup("trustline", () => getWalletBalances(ready.address)) : null,
+    lookup("passkey", () => userHasCredential(user.id)),
+  ]);
+  const telegram = channels?.find((c) => c.provider === "telegram" && c.verified_at);
+
+  return formatAccountStatus({
+    network: stellarNetwork(),
+    telegramUsername: telegram?.display_name?.replace(/^@/, "") || null,
+    walletStatus: user.wallet_status,
+    address: user.wallet_address,
+    // getWalletBalances lists USDC only when the trustline exists. A wallet
+    // that is not active yet has none, by the provisioning order.
+    trustline: !ready.ok ? false : balances && balances.some((b) => b.symbol === "USDC"),
+    pinSet: Boolean(user.pin_hash),
+    passkeyEnrolled,
+    frozen: isFrozen(user),
+  });
 }
 
 const DIRECTION_ICON = { sent: "↗", received: "↙" } as const;

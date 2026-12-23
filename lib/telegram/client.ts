@@ -244,3 +244,92 @@ export function verifyTelegramSecret(headerValue: string | null): boolean {
 
   return timingSafeEqual(a, b);
 }
+
+export interface TelegramInlineQueryResultArticle {
+  type: "article";
+  id: string;
+  title: string;
+  description?: string;
+  input_message_content: {
+    message_text: string;
+    parse_mode?: "HTML";
+  };
+  reply_markup?: {
+    inline_keyboard: Array<Array<{ text: string; url: string }>>;
+  };
+}
+
+export async function answerTelegramInlineQuery(
+  inlineQueryId: string,
+  results: TelegramInlineQueryResultArticle[],
+): Promise<void> {
+  try {
+    await callTelegram("answerInlineQuery", {
+      inline_query_id: inlineQueryId,
+      results,
+      cache_time: 5,
+      is_personal: true,
+    });
+  } catch (err) {
+    console.error("[telegram] answerInlineQuery failed", { inlineQueryId, err });
+  }
+}
+
+/**
+ * Sends a photo via Telegram `sendPhoto`, gracefully falling back to a plain
+ * text message if image rendering or upload fails.
+ */
+export async function sendPhoto({
+  to,
+  photoUrl,
+  caption,
+}: {
+  to: string;
+  photoUrl: string;
+  caption: string;
+}): Promise<string> {
+  try {
+    return await sendTelegramImage({ to, imageUrl: photoUrl, caption });
+  } catch (err) {
+    console.warn("[telegram] sendPhoto failed, falling back to text", { err });
+    return sendTelegramMessage({ to, body: caption });
+  }
+}
+
+/**
+ * Uploads an in-memory text/CSV/JSON document via Telegram `sendDocument`.
+ */
+export async function sendTelegramDocument({
+  to,
+  filename,
+  content,
+  mimeType = "text/csv",
+  caption,
+}: {
+  to: string;
+  filename: string;
+  content: string;
+  mimeType?: string;
+  caption?: string;
+}): Promise<string> {
+  const form = new FormData();
+  form.append("chat_id", to);
+  form.append(
+    "document",
+    new Blob([content], { type: mimeType }),
+    filename,
+  );
+  if (caption) {
+    form.append("caption", caption);
+  }
+
+  const res = await fetch(`${API_BASE}/bot${botToken()}/sendDocument`, {
+    method: "POST",
+    body: form,
+  });
+  const data = (await res.json()) as TelegramResponse;
+  if (!data.ok) {
+    throw new Error(`Telegram sendDocument failed: ${data.description ?? "unknown error"}`);
+  }
+  return String(data.result?.message_id ?? "");
+}

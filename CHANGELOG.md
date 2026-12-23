@@ -11,6 +11,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- A refused send now says whether the wallet is still activating or not yet
+  set up, and what to do about it.
+- `/status` chat command: network, linked Telegram username, truncated
+  address, USDC trustline, PIN/Passkey enrollment and freeze state.
+- CAP-71 delegated-policy builder preview on `/demo`, showing the exact
+  `authorize_delegate` arguments and XDR without signing or submitting.
 - Self-custodial Stellar wallets: a Stellar keypair per user, generated
   server-side and envelope-encrypted at rest (`lib/wallet/secret-envelope.ts`,
   AES-256-GCM). Wallet provisioning funds the account via Friendbot and
@@ -28,6 +34,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Local fallback decoder (used without `SENDAM_AI_BASE_URL`) understands
   hold / pending-send cancellation phrasings, spend-limit questions and more
   help and send-history variations, without loosening the strict `SEND` rules.
+- `/admin` shows the active Stellar network as a `Testnet MVP` / `Mainnet`
+  badge and a `tella-policy` card with the contract ID linked to
+  StellarExpert, or `pending_deploy` when no contract ID is configured
+  (`lib/admin/contract-status.ts`). `/api/admin/stats` returns the same as
+  `network`.
+- `/admin` contract cards now cover both Protocol 30 contracts,
+  `tella-policy` and `tella-deposit-router`: a protocol badge from the
+  deployment manifest, the SEP-55 WASM hash, and the live contract-instance
+  TTL (plus the WASM hash it actually executes) read over Stellar RPC with a
+  4s timeout. A failed RPC read degrades that card to "TTL unavailable" with
+  a fixed reason and never fails the page.
+- `/admin` growth charts with a 7d / 30d toggle (`?range=7d|30d`): daily send
+  volume, new sponsored wallets and newly verified channels split Telegram /
+  WhatsApp, bucketed in Postgres by `migrations/0031_admin_daily_series.sql`
+  and drawn as plain SVG. `/api/admin/stats` accepts the same `range`.
 
 ### Changed
 
